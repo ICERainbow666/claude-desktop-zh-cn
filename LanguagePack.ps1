@@ -895,6 +895,521 @@ function Resolve-ClaudeResources {
     }
 }
 
+# ============================================================================
+# Claude Desktop 4.x（asar 打包）支持
+# 4.x 起 i18n JSON 与语言列表 JS 全部打包进 ion-dist.asar / app.asar，
+# 且 exe 启用了 Electron asar 完整性校验 fuse。安装流程：
+#   1. 备份 claude.exe + ion-dist.asar + app.asar
+#   2. 补丁 exe 的 fuse 字节（禁用完整性校验，1 字节）
+#   3. 向两个 asar 追加 zh-CN 翻译 + 补丁语言列表 JS（数据段不动，只重写头部）
+# 卸载 = 从备份还原。
+# ============================================================================
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace ClaudeLangPack {
+    public static class AsarTool {
+        static readonly byte[] FuseSentinel = Encoding.ASCII.GetBytes("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX");
+
+        public static string PatchFuse(string exePath) {
+            byte[] buf = File.ReadAllBytes(exePath);
+            int idx = IndexOf(buf, FuseSentinel, 0);
+            if (idx < 0) return "notfound";
+            int off = idx + 32 + 2 + 4; // sentinel(32) + version(1) + length(1) + fuse index 4 (EnableEmbeddedAsarIntegrityValidation)
+            if (off >= buf.Length) return "notfound";
+            if (buf[off] == (byte)'0') return "already";
+            if (buf[off] != (byte)'1') return "unexpected:" + buf[off];
+            buf[off] = (byte)'0';
+            File.WriteAllBytes(exePath, buf);
+            return "patched";
+        }
+
+        public class HeaderInfo {
+            public string Json;
+            public long PickleSize;
+            public long BaseOffset;
+            public long FileSize;
+        }
+
+        public static HeaderInfo ReadHeader(string asarPath) {
+            using (FileStream fs = File.OpenRead(asarPath)) {
+                byte[] head = new byte[16];
+                ReadExact(fs, head, 16);
+                long S = BitConverter.ToUInt32(head, 4);
+                long strLen = BitConverter.ToUInt32(head, 12);
+                byte[] jsonBuf = new byte[strLen];
+                ReadExact(fs, jsonBuf, (int)strLen);
+                return new HeaderInfo {
+                    Json = Encoding.UTF8.GetString(jsonBuf),
+                    PickleSize = S,
+                    BaseOffset = 8 + S,
+                    FileSize = new FileInfo(asarPath).Length
+                };
+            }
+        }
+
+        // entry format: "<name>":{"size":N,"offset":"O","integrity":{...}}
+        // offsets unique per file; find entry whose [O, O+N) contains targetRel,
+        // return [openBracePos, closeBraceEnd) of the entry value object
+        public static int[] FindEntryByDataOffset(string json, long targetRel) {
+            var rx = new Regex("\"size\":(\\d+),\"offset\":\"(\\d+)\"", RegexOptions.Compiled);
+            foreach (Match m in rx.Matches(json)) {
+                long size = long.Parse(m.Groups[1].Value);
+                long off = long.Parse(m.Groups[2].Value);
+                if (targetRel >= off && targetRel < off + size) {
+                    int brace = json.LastIndexOf("\":{", m.Index, StringComparison.Ordinal);
+                    if (brace < 0) return null;
+                    int objStart = brace + 2;
+                    int depth = 0; bool inStr = false;
+                    for (int i = objStart; i < json.Length; i++) {
+                        char c = json[i];
+                        if (inStr) { if (c == '\\') i++; else if (c == '"') inStr = false; }
+                        else {
+                            if (c == '"') inStr = true;
+                            else if (c == '{') depth++;
+                            else if (c == '}') { depth--; if (depth == 0) return new int[] { objStart, i + 1 }; }
+                        }
+                    }
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        public static int[] FindEntryObject(string json, string name) {
+            string key = "\"" + name + "\":{";
+            int start = json.IndexOf(key, StringComparison.Ordinal);
+            if (start < 0) return null;
+            int objStart = start + key.Length - 1;
+            int depth = 0; bool inStr = false;
+            for (int i = objStart; i < json.Length; i++) {
+                char c = json[i];
+                if (inStr) { if (c == '\\') i++; else if (c == '"') inStr = false; }
+                else {
+                    if (c == '"') inStr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}') { depth--; if (depth == 0) return new int[] { start, i + 1 }; }
+                }
+            }
+            return null;
+        }
+
+        public static byte[] ExtractEntry(string asarPath, long baseOffset, long offset, long size) {
+            using (FileStream fs = File.OpenRead(asarPath)) {
+                byte[] buf = new byte[size];
+                ReadExactAt(fs, buf, (int)size, baseOffset + offset);
+                return buf;
+            }
+        }
+
+        public static string IntegrityJson(byte[] content) {
+            using (var sha = SHA256.Create()) {
+                var blocks = new List<string>();
+                int BLOCK = 4194304;
+                for (int off = 0; off < content.Length; off += BLOCK) {
+                    int n = Math.Min(BLOCK, content.Length - off);
+                    blocks.Add(HashHex(sha, content, off, n));
+                }
+                string hash = HashHex(sha, content, 0, content.Length);
+                var sb = new StringBuilder();
+                sb.Append("{\"algorithm\":\"SHA256\",\"hash\":\"").Append(hash)
+                  .Append("\",\"blockSize\":4194304,\"blocks\":[");
+                for (int i = 0; i < blocks.Count; i++) {
+                    if (i > 0) sb.Append(',');
+                    sb.Append('"').Append(blocks[i]).Append('"');
+                }
+                sb.Append("]}");
+                return sb.ToString();
+            }
+        }
+
+        static string HashHex(SHA256 sha, byte[] data, int off, int count) {
+            var h = sha.ComputeHash(data, off, count);
+            var sb = new StringBuilder(h.Length * 2);
+            foreach (byte b in h) sb.Append(b.ToString("x2"));
+            return sb.ToString();
+        }
+
+        public static string EntryJson(long size, long offset, byte[] content) {
+            return "{\"size\":" + size + ",\"offset\":\"" + offset + "\",\"integrity\":" + IntegrityJson(content) + "}";
+        }
+
+        public static void WriteModifiedAsar(string inAsar, string outAsar, string newHeaderJson, List<byte[]> appended) {
+            byte[] jsonBytes = Encoding.UTF8.GetBytes(newHeaderJson);
+            long strLen = jsonBytes.Length;
+            int pad = (int)((4 - (strLen % 4)) % 4);
+            long payloadSize = 4 + strLen + pad;
+            long S2 = 4 + payloadSize;
+            long inBase = ReadPickleSize(inAsar) + 8;
+            long inFileLength = new FileInfo(inAsar).Length;
+
+            using (FileStream inFs = File.OpenRead(inAsar))
+            using (FileStream outFs = File.Create(outAsar)) {
+                byte[] head = new byte[16];
+                WriteU32(head, 0, 4);
+                WriteU32(head, 4, S2);
+                WriteU32(head, 8, payloadSize);
+                WriteU32(head, 12, strLen);
+                outFs.Write(head, 0, 16);
+                outFs.Write(jsonBytes, 0, jsonBytes.Length);
+                if (pad > 0) outFs.Write(new byte[4], 0, pad);
+                inFs.Seek(inBase, SeekOrigin.Begin);
+                byte[] buf = new byte[4 * 1024 * 1024];
+                long remaining = inFileLength - inBase;
+                int n;
+                while (remaining > 0 && (n = inFs.Read(buf, 0, (int)Math.Min(buf.Length, remaining))) > 0) {
+                    outFs.Write(buf, 0, n);
+                    remaining -= n;
+                }
+                foreach (var c in appended) outFs.Write(c, 0, c.Length);
+            }
+        }
+
+        static long ReadPickleSize(string path) {
+            using (FileStream fs = File.OpenRead(path)) {
+                byte[] head = new byte[16];
+                ReadExact(fs, head, 16);
+                return BitConverter.ToUInt32(head, 4);
+            }
+        }
+
+        static int IndexOf(byte[] haystack, byte[] needle, int start) {
+            for (int i = start; i <= haystack.Length - needle.Length; i++) {
+                int j = 0;
+                for (; j < needle.Length; j++) if (haystack[i + j] != needle[j]) break;
+                if (j == needle.Length) return i;
+            }
+            return -1;
+        }
+
+        static void ReadExact(FileStream fs, byte[] buf, int count) {
+            int read = 0;
+            while (read < count) {
+                int n = fs.Read(buf, read, count - read);
+                if (n <= 0) throw new IOException("unexpected EOF");
+                read += n;
+            }
+        }
+
+        static void ReadExactAt(FileStream fs, byte[] buf, int count, long position) {
+            fs.Seek(position, SeekOrigin.Begin);
+            ReadExact(fs, buf, count);
+        }
+
+        static void WriteU32(byte[] buf, int off, long val) {
+            buf[off] = (byte)(val & 0xFF);
+            buf[off + 1] = (byte)((val >> 8) & 0xFF);
+            buf[off + 2] = (byte)((val >> 16) & 0xFF);
+            buf[off + 3] = (byte)((val >> 24) & 0xFF);
+        }
+
+        public static List<long> FindAll(byte[] data, string pattern) {
+            var nb = Encoding.ASCII.GetBytes(pattern);
+            var result = new List<long>();
+            int i = 0;
+            while (true) {
+                int p = IndexOf(data, nb, i);
+                if (p < 0) break;
+                result.Add(p);
+                i = p + 1;
+            }
+            return result;
+        }
+
+        public static byte[] ReadAll(string path) { return File.ReadAllBytes(path); }
+    }
+}
+'@ -Language CSharp
+
+function Test-IsV4Layout {
+    param([Parameter(Mandatory = $true)][string]$ResourcesPath)
+    return (Test-Path -LiteralPath (Join-Path $ResourcesPath "ion-dist.asar") -PathType Leaf)
+}
+
+function Backup-V4Files {
+    param([Parameter(Mandatory = $true)][string]$ResourcesPath, [Parameter(Mandatory = $true)][string]$ClaudeVersion)
+
+    $claudeExe = Join-Path (Split-Path -Parent $ResourcesPath) "claude.exe"
+    $ionAsar = Join-Path $ResourcesPath "ion-dist.asar"
+    $appAsar = Join-Path $ResourcesPath "app.asar"
+    $markerFile = Join-Path $backupDir "version.txt"
+
+    # 若备份存在但属于旧版本（Claude 已自动更新），作废重建
+    if (Test-Path -LiteralPath $markerFile -PathType Leaf) {
+        $backedUpVersion = (Get-Content -LiteralPath $markerFile -Raw).Trim()
+        if ($backedUpVersion -ne $ClaudeVersion) {
+            Write-Host "  检测到 Claude 已从 $backedUpVersion 升级到 $ClaudeVersion，作废旧备份" -ForegroundColor Yellow
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $backupDir "ion-dist.asar.orig") -PathType Leaf) {
+        Write-Host "  备份已存在（版本 $($ClaudeVersion)），跳过备份"
+        return
+    }
+
+    [System.IO.Directory]::CreateDirectory($backupDir) | Out-Null
+    Grant-WriteAccess -Path $claudeExe
+    Grant-WriteAccess -Path $ionAsar
+    Grant-WriteAccess -Path $appAsar
+    Copy-Item -LiteralPath $claudeExe -Destination (Join-Path $backupDir "claude.exe.orig") -Force
+    Copy-Item -LiteralPath $ionAsar -Destination (Join-Path $backupDir "ion-dist.asar.orig") -Force
+    Copy-Item -LiteralPath $appAsar -Destination (Join-Path $backupDir "app.asar.orig") -Force
+    Set-Content -LiteralPath $markerFile -Value $ClaudeVersion -Encoding ASCII
+    Write-Host "  已备份 claude.exe / ion-dist.asar / app.asar（版本 $ClaudeVersion）"
+}
+
+function Restore-V4Files {
+    Write-Host "  从备份还原 claude.exe / ion-dist.asar / app.asar..."
+    foreach ($f in @("claude.exe.orig", "ion-dist.asar.orig", "app.asar.orig")) {
+        $src = Join-Path $backupDir $f
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "备份缺失: $src" }
+    }
+    $resolved = Resolve-ClaudeResources
+    $appDir = Split-Path -Parent $resolved.ResourcesPath
+    $pairs = @(
+        @{ Src = "claude.exe.orig"; Dst = (Join-Path $appDir "claude.exe") },
+        @{ Src = "ion-dist.asar.orig"; Dst = (Join-Path $resolved.ResourcesPath "ion-dist.asar") },
+        @{ Src = "app.asar.orig"; Dst = (Join-Path $resolved.ResourcesPath "app.asar") }
+    )
+    foreach ($p in $pairs) {
+        Grant-WriteAccess -Path $p.Dst
+        Copy-Item -LiteralPath (Join-Path $backupDir $p.Src) -Destination $p.Dst -Force
+        Write-Host "  还原: $(Split-Path $p.Dst -Leaf)"
+    }
+    Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "  备份已清理"
+}
+
+function Invoke-V4AsarSurgery {
+    param(
+        [Parameter(Mandatory = $true)][string]$AsarPath,
+        [Parameter(Mandatory = $true)][hashtable]$Patterns,
+        [Parameter(Mandatory = $true)][hashtable]$Additions,  # entryPath -> content bytes
+        [Parameter(Mandatory = $true)][string]$OutAsar
+    )
+
+    $hdr = [ClaudeLangPack.AsarTool]::ReadHeader($AsarPath)
+    $json = $hdr.Json
+    $appended = New-Object System.Collections.Generic.List[byte[]]
+    $appendOffset = $hdr.FileSize - $hdr.BaseOffset
+
+    $data = [ClaudeLangPack.AsarTool]::ReadAll($AsarPath)
+    foreach ($pat in $Patterns.Keys) {
+        $positions = [ClaudeLangPack.AsarTool]::FindAll($data, $pat)
+        if ($positions.Count -eq 0) {
+            Write-Host "  [提示] 未找到语言列表模式（可能已补丁或格式变化），跳过" -ForegroundColor DarkGray
+            continue
+        }
+        $targetRel = [long]$positions[0] - $hdr.BaseOffset
+        $range = [ClaudeLangPack.AsarTool]::FindEntryByDataOffset($json, $targetRel)
+        if (-not $range) { throw "无法定位包含语言列表的条目" }
+        $entryJson = $json.Substring($range[0], $range[1] - $range[0])
+        if ($entryJson -notmatch '"size":(\d+),"offset":"(\d+)"') { throw "无法解析条目" }
+        $size = [long]$Matches[1]; $off = [long]$Matches[2]
+        $content = [ClaudeLangPack.AsarTool]::ExtractEntry($AsarPath, $hdr.BaseOffset, $off, $size)
+        $text = [System.Text.Encoding]::UTF8.GetString($content)
+        $text = $text.Replace($pat, $Patterns[$pat])
+        $patched = [System.Text.Encoding]::UTF8.GetBytes($text)
+        $newEntry = [ClaudeLangPack.AsarTool]::EntryJson($patched.Length, $appendOffset, $patched)
+        $json = $json.Remove($range[0], $range[1] - $range[0]).Insert($range[0], $newEntry)
+        $appended.Add($patched)
+        $appendOffset += $patched.Length
+    }
+
+    foreach ($entryPath in $Additions.Keys) {
+        $content = $Additions[$entryPath]
+        $entry = [ClaudeLangPack.AsarTool]::EntryJson($content.Length, $appendOffset, $content)
+        $parts = $entryPath.Split('/')
+        $name = $parts[-1]
+        # 逐级定位父目录的 files 对象，把新条目插到最内层
+        $cursor = 0; $pos = -1
+        for ($i = 0; $i -lt $parts.Length - 1; $i++) {
+            $needle = '"' + $parts[$i] + '":{"files":{'
+            $pos = $json.IndexOf($needle, $cursor, [System.StringComparison]::Ordinal)
+            if ($pos -lt 0) { throw "未找到目录条目: $($parts[$i])" }
+            $cursor = $pos + $needle.Length
+        }
+        $json = $json.Insert($cursor, '"' + $name + '":' + $entry + ',')
+        $appendOffset += $content.Length
+        $appended.Add($content)
+    }
+
+    [ClaudeLangPack.AsarTool]::WriteModifiedAsar($AsarPath, $OutAsar, $json, $appended)
+}
+
+function Install-LanguagePackV4 {
+    Write-Host ""
+    Write-Host "=== Claude Desktop 4.x 中文语言包安装（asar 模式） ==="
+    Write-Host ""
+
+    $totalSteps = 6
+
+    Write-Host ""
+    Write-Host "[1/$totalSteps] 查找 Claude Desktop..."
+    $resolved = Resolve-ClaudeResources
+    Write-Host "  Claude: $($resolved.ClaudePath)"
+    Write-Host "  版本:  $($resolved.Version)"
+
+    $required = Get-RequiredTranslationFiles -InstalledVersion $resolved.Version
+
+    foreach ($item in $required) {
+        if (-not (Test-Path -LiteralPath $item.Path -PathType Leaf)) {
+            throw "缺少翻译文件: $($item.Path)"
+        }
+    }
+    Write-Host "  翻译文件: OK"
+
+    Write-Host ""
+    Write-Host "[2/$totalSteps] 备份原始文件..."
+    Backup-V4Files -ResourcesPath $resolved.ResourcesPath -ClaudeVersion $resolved.Version
+
+    Write-Host ""
+    Write-Host "[3/$totalSteps] 还原到原始状态（保证幂等）..."
+    Restore-V4FilesKeepBackup
+    # 还原后重新解析路径
+    $resolved = Resolve-ClaudeResources
+
+    Write-Host ""
+    Write-Host "[4/$totalSteps] 禁用 asar 完整性校验（fuse 补丁）..."
+    $claudeExe = Join-Path (Split-Path -Parent $resolved.ResourcesPath) "claude.exe"
+    Grant-WriteAccess -Path $claudeExe
+    $fuseResult = [ClaudeLangPack.AsarTool]::PatchFuse($claudeExe)
+    switch ($fuseResult) {
+        "patched" { Write-Host "  fuse 已禁用" }
+        "already" { Write-Host "  fuse 已是禁用状态" }
+        default   { Write-Host "  [警告] fuse 状态异常: $fuseResult（继续尝试）" -ForegroundColor Yellow }
+    }
+
+    Write-Host ""
+    Write-Host "[5/$totalSteps] 注入翻译与语言注册（修改 ion-dist.asar / app.asar）..."
+    try {
+        $ionAsar = Join-Path $resolved.ResourcesPath "ion-dist.asar"
+        $appAsar = Join-Path $resolved.ResourcesPath "app.asar"
+        Grant-WriteAccess -Path $ionAsar
+        Grant-WriteAccess -Path $appAsar
+
+        $zhContent = [System.IO.File]::ReadAllBytes($required[0].Path)
+        $dynContent = [System.IO.File]::ReadAllBytes($required[2].Path)
+        $shellZh = [System.IO.File]::ReadAllBytes($required[1].Path)
+
+        # ion-dist.asar：语言数组 + 对象映射补丁，注入 i18n/zh-CN.json 与 dynamic
+        Invoke-V4AsarSurgery -AsarPath $ionAsar -OutAsar "$ionAsar.new" `
+            -Patterns @{
+                '["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID"]' = '["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID","zh-CN"]';
+                ',"id-ID":"id"}' = ',"id-ID":"id","zh-CN":"zh"}'
+            } `
+            -Additions @{
+                "i18n/zh-CN.json" = $zhContent;
+                "i18n/dynamic/zh-CN.json" = $dynContent
+            }
+        Move-Item -LiteralPath "$ionAsar.new" -Destination $ionAsar -Force
+        Write-Host "  ion-dist.asar: OK"
+
+        # app.asar：shell 语言白名单 fwt 补丁 + 注入 resources/i18n/zh-CN.json
+        Invoke-V4AsarSurgery -AsarPath $appAsar -OutAsar "$appAsar.new" `
+            -Patterns @{ 'id:"id-ID"}' = 'id:"id-ID","zh":"zh-CN"}' } `
+            -Additions @{ "resources/i18n/zh-CN.json" = $shellZh }
+        Move-Item -LiteralPath "$appAsar.new" -Destination $appAsar -Force
+        Write-Host "  app.asar: OK"
+    }
+    catch {
+        Write-Host "  [错误] asar 修改失败: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  正在从备份还原..." -ForegroundColor Yellow
+        try { Restore-V4FilesKeepBackup } catch {}
+        return
+    }
+
+    Write-Host ""
+    Write-Host "[6/$totalSteps] 更新配置..."
+    try {
+        Update-Config -Locale "zh-CN" -Version $resolved.Version
+        Clear-ClaudeRuntimeCache -Version $resolved.Version
+    }
+    catch {
+        Write-Host "  [错误] 更新配置失败: $($_.Exception.Message)" -ForegroundColor Red
+        return
+    }
+
+    Write-Host ""
+    Write-Host "=== 语言包安装完成 ==="
+    if ($NoRestart) {
+        Write-Host "请手动重启 Claude Desktop 使更改生效。"
+    } else {
+        Write-Host ""
+        Restart-Claude
+    }
+}
+
+function Restore-V4FilesKeepBackup {
+    # 还原三个文件但保留备份（用于安装前重置，保证幂等）
+    $resolved = Resolve-ClaudeResources
+    $appDir = Split-Path -Parent $resolved.ResourcesPath
+    $pairs = @(
+        @{ Src = "claude.exe.orig"; Dst = (Join-Path $appDir "claude.exe") },
+        @{ Src = "ion-dist.asar.orig"; Dst = (Join-Path $resolved.ResourcesPath "ion-dist.asar") },
+        @{ Src = "app.asar.orig"; Dst = (Join-Path $resolved.ResourcesPath "app.asar") }
+    )
+    foreach ($p in $pairs) {
+        $src = Join-Path $backupDir $p.Src
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            Grant-WriteAccess -Path $p.Dst
+            Copy-Item -LiteralPath $src -Destination $p.Dst -Force
+        }
+    }
+}
+
+function Uninstall-LanguagePackV4 {
+    Write-Host ""
+    Write-Host "=== Claude Desktop 4.x 中文语言包卸载（asar 模式） ==="
+    Write-Host ""
+
+    Write-Host "[1/4] 查找 Claude Desktop..."
+    $resolved = Resolve-ClaudeResources
+    Write-Host "  Claude: $($resolved.ClaudePath)"
+    Write-Host "  版本:  $($resolved.Version)"
+
+    Write-Host ""
+    Write-Host "[2/4] 检查备份..."
+    if (-not (Test-Path -LiteralPath (Join-Path $backupDir "ion-dist.asar.orig") -PathType Leaf)) {
+        Write-Host "  [错误] 未找到备份，无法卸载。" -ForegroundColor Red
+        Write-Host "  如果 Claude 仍显示中文，请重装 Claude Desktop 恢复。" -ForegroundColor Yellow
+        return
+    }
+
+    Write-Host ""
+    Write-Host "[3/4] 还原原始文件..."
+    try { Restore-V4Files } catch {
+        Write-Host "  [错误] 还原失败: $($_.Exception.Message)" -ForegroundColor Red
+        return
+    }
+
+    Write-Host ""
+    Write-Host "[4/4] 恢复配置..."
+    try {
+        Update-Config -Locale "en-US" -Version $resolved.Version
+        Clear-ClaudeRuntimeCache -Version $resolved.Version
+    }
+    catch {
+        Write-Host "  [错误] 恢复配置失败: $($_.Exception.Message)" -ForegroundColor Red
+        return
+    }
+
+    Write-Host ""
+    Write-Host "=== 语言包卸载完成 ==="
+    if ($NoRestart) {
+        Write-Host "请手动重启 Claude Desktop 使更改生效。"
+    } else {
+        Write-Host ""
+        Restart-Claude
+    }
+}
+
 function Install-LanguagePack {
     Write-Host ""
     Write-Host "=== Claude Desktop 中文语言包安装 ==="
@@ -1210,14 +1725,21 @@ Ensure-Administrator -Arguments $scriptArgs
 
 $exitCode = 0
 try {
+    # 4.x（asar 打包）走专用流程
+    $isV4 = $false
+    try {
+        $resolvedCheck = Resolve-ClaudeResources
+        $isV4 = Test-IsV4Layout -ResourcesPath $resolvedCheck.ResourcesPath
+    } catch {}
+
     if ($Extract) {
         Extract-EnglishFiles
     }
     elseif ($Uninstall) {
-        Uninstall-LanguagePack
+        if ($isV4) { Uninstall-LanguagePackV4 } else { Uninstall-LanguagePack }
     }
     else {
-        Install-LanguagePack
+        if ($isV4) { Install-LanguagePackV4 } else { Install-LanguagePack }
     }
 }
 catch {
