@@ -51,7 +51,8 @@ foreach ($vDir in $versionDirs) {
     $fileDefs = @(
         @{ Path = (Join-Path $vDir.FullName "ion-dist\zh-CN.json") },
         @{ Path = (Join-Path $vDir.FullName "desktop-shell\zh-CN.json") },
-        @{ Path = (Join-Path $vDir.FullName "ion-dist\dynamic\zh-CN.json") }
+        @{ Path = (Join-Path $vDir.FullName "ion-dist\dynamic\zh-CN.json") },
+        @{ Path = (Join-Path $vDir.FullName "frame-shell\zh-CN.json") }
     )
     foreach ($f in $fileDefs) {
         if (-not (Test-Path -LiteralPath $f.Path -PathType Leaf)) { continue }
@@ -80,7 +81,8 @@ foreach ($vDir in $versionDirs) {
     $fileDefs = @(
         @{ Entry = "$ver/ion-dist/zh-CN.json";         Path = (Join-Path $vDir.FullName "ion-dist\zh-CN.json") },
         @{ Entry = "$ver/desktop-shell/zh-CN.json";    Path = (Join-Path $vDir.FullName "desktop-shell\zh-CN.json") },
-        @{ Entry = "$ver/ion-dist/dynamic/zh-CN.json"; Path = (Join-Path $vDir.FullName "ion-dist\dynamic\zh-CN.json") }
+        @{ Entry = "$ver/ion-dist/dynamic/zh-CN.json"; Path = (Join-Path $vDir.FullName "ion-dist\dynamic\zh-CN.json") },
+        @{ Entry = "$ver/frame-shell/zh-CN.json";      Path = (Join-Path $vDir.FullName "frame-shell\zh-CN.json") }
     )
     foreach ($f in $fileDefs) {
         if (-not (Test-Path -LiteralPath $f.Path -PathType Leaf)) { continue }

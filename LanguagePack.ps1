@@ -862,7 +862,9 @@ function Get-RequiredTranslationFiles {
     $required = @(
         [pscustomobject]@{ Name = "ion-dist"; Path = (Join-Path $versionDir "ion-dist\zh-CN.json") },
         [pscustomobject]@{ Name = "desktop-shell"; Path = (Join-Path $versionDir "desktop-shell\zh-CN.json") },
-        [pscustomobject]@{ Name = "dynamic"; Path = (Join-Path $versionDir "ion-dist\dynamic\zh-CN.json") }
+        [pscustomobject]@{ Name = "dynamic"; Path = (Join-Path $versionDir "ion-dist\dynamic\zh-CN.json") },
+        # 5.x 起新增：frame-shell（工件/代码预览面板）翻译，旧版本目录可能没有，允许缺失
+        [pscustomobject]@{ Name = "frame-shell"; Path = (Join-Path $versionDir "frame-shell\zh-CN.json") }
     )
 
     foreach ($item in $required) {
@@ -979,6 +981,73 @@ namespace ClaudeLangPack {
                 }
             }
             return null;
+        }
+
+        // 跳过 json 中从 start（应为 '{'）开始的平衡对象，返回其闭合 '}' 之后的位置
+        static int SkipJsonObject(string json, int start) {
+            int depth = 0; bool inStr = false;
+            for (int i = start; i < json.Length; i++) {
+                char c = json[i];
+                if (inStr) { if (c == '\\') i++; else if (c == '"') inStr = false; }
+                else {
+                    if (c == '"') inStr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}') { depth--; if (depth == 0) return i + 1; }
+                }
+            }
+            return -1;
+        }
+
+        // 在 filesObjStart（一个 files 对象的 '{' 位置）的直接子项中查找名为 name 的子对象，
+        // 返回该子对象值 '{' 的位置；找不到返回 -1。尊重嵌套与字符串转义。
+        static int FindChildObjectStart(string json, int filesObjStart, string name) {
+            string needle = "\"" + name + "\"";
+            int i = filesObjStart + 1;
+            while (i < json.Length) {
+                if (json[i] == '}') return -1;
+                if (json[i] != '"') { i++; continue; }
+                // 读取键字符串
+                int keyStart = i;
+                i++;
+                while (i < json.Length) {
+                    if (json[i] == '\\') { i += 2; continue; }
+                    if (json[i] == '"') break;
+                    i++;
+                }
+                string key = json.Substring(keyStart, i - keyStart + 1);
+                i++; // 过闭引号
+                while (i < json.Length && json[i] != ':') i++;
+                i++; // 过 ':'
+                while (i < json.Length && json[i] == ' ') i++;
+                if (i >= json.Length) return -1;
+                if (json[i] == '{') {
+                    if (key == needle) return i;
+                    i = SkipJsonObject(json, i);
+                    if (i < 0) return -1;
+                } else {
+                    while (i < json.Length && json[i] != ',' && json[i] != '}') i++;
+                }
+                if (i < json.Length && json[i] == ',') i++;
+            }
+            return -1;
+        }
+
+        // 定位 entryPath（"a/b/c.json"）的目标目录：逐级进入子目录的 files 对象，
+        // 返回插入点（目标目录 files 对象 '{' 之后）。与朴素子串搜索不同，
+        // 本方法尊重嵌套层级，避免把条目插进同名但更深层的目录。
+        public static int LocateDirInsertPos(string json, string entryPath) {
+            string[] parts = entryPath.Split('/');
+            int rootFiles = json.IndexOf("\"files\":{", StringComparison.Ordinal);
+            if (rootFiles < 0) throw new Exception("header 中未找到根 files 对象");
+            int obj = rootFiles + 8; // '{' 位置（"files":{ 中 '{' 在第 9 个字符）
+            for (int i = 0; i < parts.Length - 1; i++) {
+                int child = FindChildObjectStart(json, obj, parts[i]);
+                if (child < 0) throw new Exception("未找到目录条目: " + parts[i]);
+                int files = json.IndexOf("\"files\":{", child, StringComparison.Ordinal);
+                if (files < 0) throw new Exception("未找到目录条目: " + parts[i]);
+                obj = files + 8;
+            }
+            return obj + 1; // 插入点：目标目录 files 对象 '{' 之后
         }
 
         public static int[] FindEntryObject(string json, string name) {
@@ -1200,6 +1269,10 @@ function Invoke-V4AsarSurgery {
     $appendOffset = $hdr.FileSize - $hdr.BaseOffset
 
     $data = [ClaudeLangPack.AsarTool]::ReadAll($AsarPath)
+
+    # 第一遍：把每个模式归组到其所在条目（同一 asar 条目内的多个模式必须合并处理，
+    # 否则第一个补丁替换条目后，其余模式将无法在 header 中重新定位）
+    $groups = @{}
     foreach ($pat in $Patterns.Keys) {
         $positions = [ClaudeLangPack.AsarTool]::FindAll($data, $pat)
         if ($positions.Count -eq 0) {
@@ -1209,12 +1282,26 @@ function Invoke-V4AsarSurgery {
         $targetRel = [long]$positions[0] - $hdr.BaseOffset
         $range = [ClaudeLangPack.AsarTool]::FindEntryByDataOffset($json, $targetRel)
         if (-not $range) { throw "无法定位包含语言列表的条目" }
+        $key = "$($range[0])"
+        if (-not $groups.ContainsKey($key)) {
+            $groups[$key] = @{ Rel = $targetRel; Patches = @() }
+        }
+        $groups[$key].Patches += , @($pat, $Patterns[$pat])
+    }
+
+    # 第二遍：逐条目提取、统一替换、写回（定位始终基于当前 $json，容忍替换造成的位移）
+    foreach ($key in $groups.Keys) {
+        $g = $groups[$key]
+        $range = [ClaudeLangPack.AsarTool]::FindEntryByDataOffset($json, $g.Rel)
+        if (-not $range) { throw "无法定位包含语言列表的条目" }
         $entryJson = $json.Substring($range[0], $range[1] - $range[0])
         if ($entryJson -notmatch '"size":(\d+),"offset":"(\d+)"') { throw "无法解析条目" }
         $size = [long]$Matches[1]; $off = [long]$Matches[2]
         $content = [ClaudeLangPack.AsarTool]::ExtractEntry($AsarPath, $hdr.BaseOffset, $off, $size)
         $text = [System.Text.Encoding]::UTF8.GetString($content)
-        $text = $text.Replace($pat, $Patterns[$pat])
+        foreach ($p in $g.Patches) {
+            $text = $text.Replace($p[0], $p[1])
+        }
         $patched = [System.Text.Encoding]::UTF8.GetBytes($text)
         $newEntry = [ClaudeLangPack.AsarTool]::EntryJson($patched.Length, $appendOffset, $patched)
         $json = $json.Remove($range[0], $range[1] - $range[0]).Insert($range[0], $newEntry)
@@ -1227,15 +1314,9 @@ function Invoke-V4AsarSurgery {
         $entry = [ClaudeLangPack.AsarTool]::EntryJson($content.Length, $appendOffset, $content)
         $parts = $entryPath.Split('/')
         $name = $parts[-1]
-        # 逐级定位父目录的 files 对象，把新条目插到最内层
-        $cursor = 0; $pos = -1
-        for ($i = 0; $i -lt $parts.Length - 1; $i++) {
-            $needle = '"' + $parts[$i] + '":{"files":{'
-            $pos = $json.IndexOf($needle, $cursor, [System.StringComparison]::Ordinal)
-            if ($pos -lt 0) { throw "未找到目录条目: $($parts[$i])" }
-            $cursor = $pos + $needle.Length
-        }
-        $json = $json.Insert($cursor, '"' + $name + '":' + $entry + ',')
+        # 逐级定位父目录的 files 对象（尊重嵌套层级），把新条目插到最内层
+        $pos = [ClaudeLangPack.AsarTool]::LocateDirInsertPos($json, $entryPath)
+        $json = $json.Insert($pos, '"' + $name + '":' + $entry + ',')
         $appendOffset += $content.Length
         $appended.Add($content)
     }
@@ -1260,6 +1341,8 @@ function Install-LanguagePackV4 {
 
     foreach ($item in $required) {
         if (-not (Test-Path -LiteralPath $item.Path -PathType Leaf)) {
+            # frame-shell 为 5.x 起的可选翻译，旧版本目录没有时不报错
+            if ($item.Name -eq "frame-shell") { continue }
             throw "缺少翻译文件: $($item.Path)"
         }
     }
@@ -1294,9 +1377,22 @@ function Install-LanguagePackV4 {
         Grant-WriteAccess -Path $ionAsar
         Grant-WriteAccess -Path $appAsar
 
-        $zhContent = [System.IO.File]::ReadAllBytes($required[0].Path)
-        $dynContent = [System.IO.File]::ReadAllBytes($required[2].Path)
-        $shellZh = [System.IO.File]::ReadAllBytes($required[1].Path)
+        $zhContent = [System.IO.File]::ReadAllBytes(($required | Where-Object Name -eq "ion-dist").Path)
+        $dynContent = [System.IO.File]::ReadAllBytes(($required | Where-Object Name -eq "dynamic").Path)
+        $shellZh = [System.IO.File]::ReadAllBytes(($required | Where-Object Name -eq "desktop-shell").Path)
+
+        # frame-shell（5.x 起的工件/代码预览面板）：存在翻译文件且 asar 中确有该面板时才处理
+        $frameShellZh = $null
+        $frameShellItem = $required | Where-Object Name -eq "frame-shell"
+        if ($frameShellItem -and (Test-Path -LiteralPath $frameShellItem.Path -PathType Leaf)) {
+            $appHeaderJson = [ClaudeLangPack.AsarTool]::ReadHeader($appAsar).Json
+            if ($appHeaderJson.Contains('frame-shell.html')) {
+                $frameShellZh = [System.IO.File]::ReadAllBytes($frameShellItem.Path)
+            }
+            else {
+                Write-Host "  [提示] 当前版本无 frame-shell 面板，跳过其翻译" -ForegroundColor DarkGray
+            }
+        }
 
         # ion-dist.asar：语言数组 + 对象映射补丁，注入 i18n/zh-CN.json 与 dynamic
         Invoke-V4AsarSurgery -AsarPath $ionAsar -OutAsar "$ionAsar.new" `
@@ -1312,9 +1408,17 @@ function Install-LanguagePackV4 {
         Write-Host "  ion-dist.asar: OK"
 
         # app.asar：shell 语言白名单 fwt 补丁 + 注入 resources/i18n/zh-CN.json
+        $appPatterns = @{ 'id:"id-ID"}' = 'id:"id-ID","zh":"zh-CN"}' }
+        $appAdditions = @{ "resources/i18n/zh-CN.json" = $shellZh }
+        if ($frameShellZh) {
+            # frame-shell 的语言白名单在 frame-shell.html 的 meta 标签中（data-shipped / data-catalogs）
+            $appPatterns['data-shipped="en-US,de-DE,fr-FR,ko-KR,ja-JP,es-419,es-ES,it-IT,hi-IN,pt-BR,id-ID"'] = 'data-shipped="en-US,de-DE,fr-FR,ko-KR,ja-JP,es-419,es-ES,it-IT,hi-IN,pt-BR,id-ID,zh-CN"'
+            $appPatterns['id-ID:ebbc06132385" />'] = 'id-ID:ebbc06132385,zh-CN:0d3a9b7f2c51" />'
+            $appAdditions["resources/frame/shell/i18n/frame-shell/zh-CN.json"] = $frameShellZh
+        }
         Invoke-V4AsarSurgery -AsarPath $appAsar -OutAsar "$appAsar.new" `
-            -Patterns @{ 'id:"id-ID"}' = 'id:"id-ID","zh":"zh-CN"}' } `
-            -Additions @{ "resources/i18n/zh-CN.json" = $shellZh }
+            -Patterns $appPatterns `
+            -Additions $appAdditions
         Move-Item -LiteralPath "$appAsar.new" -Destination $appAsar -Force
         Write-Host "  app.asar: OK"
     }
@@ -1435,6 +1539,8 @@ function Install-LanguagePack {
 
     foreach ($item in $required) {
         if (-not (Test-Path -LiteralPath $item.Path -PathType Leaf)) {
+            # frame-shell 为 5.x 起的可选翻译，旧版本目录没有时不报错
+            if ($item.Name -eq "frame-shell") { continue }
             throw "缺少翻译文件: $($item.Path)"
         }
 
