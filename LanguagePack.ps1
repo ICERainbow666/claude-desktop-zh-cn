@@ -1276,17 +1276,31 @@ function Invoke-V4AsarSurgery {
     foreach ($pat in $Patterns.Keys) {
         $positions = [ClaudeLangPack.AsarTool]::FindAll($data, $pat)
         if ($positions.Count -eq 0) {
-            Write-Host "  [提示] 未找到语言列表模式（可能已补丁或格式变化），跳过" -ForegroundColor DarkGray
+            Write-Host "  [提示] 未找到模式（已补丁或格式不同，跳过）: $($pat.Substring(0, [Math]::Min(40, $pat.Length)))..." -ForegroundColor DarkGray
             continue
         }
-        $targetRel = [long]$positions[0] - $hdr.BaseOffset
-        $range = [ClaudeLangPack.AsarTool]::FindEntryByDataOffset($json, $targetRel)
-        if (-not $range) { throw "无法定位包含语言列表的条目" }
-        $key = "$($range[0])"
-        if (-not $groups.ContainsKey($key)) {
-            $groups[$key] = @{ Rel = $targetRel; Patches = @() }
+        # 同一模式可能出现在多个条目里：5.x 起渲染包把语言清单复制进多个 chunk
+        # （登录页 / shared-130 的语言解析器 / shared-25 的语言校验器），
+        # 只补第一处会导致应用仍回退英文，因此必须逐条目全部补丁。
+        $done = @{}
+        $hits = 0
+        foreach ($pos in $positions) {
+            $targetRel = [long]$pos - $hdr.BaseOffset
+            $range = [ClaudeLangPack.AsarTool]::FindEntryByDataOffset($json, $targetRel)
+            if (-not $range) { throw "无法定位包含语言列表的条目" }
+            $key = "$($range[0])"
+            if ($done.ContainsKey($key)) { continue }
+            $done[$key] = $true
+            $hits++
+            if (-not $groups.ContainsKey($key)) {
+                $groups[$key] = @{ Rel = $targetRel; Patches = @() }
+            }
+            $groups[$key].Patches += , @($pat, $Patterns[$pat])
         }
-        $groups[$key].Patches += , @($pat, $Patterns[$pat])
+        Write-Host "  模式命中 $hits 个条目: $($pat.Substring(0, [Math]::Min(40, $pat.Length)))..." -ForegroundColor DarkGray
+    }
+    if ($groups.Count -eq 0) {
+        Write-Host "  [警告] 所有语言列表模式均未命中，界面可能仍是英文" -ForegroundColor Yellow
     }
 
     # 第二遍：逐条目提取、统一替换、写回（定位始终基于当前 $json，容忍替换造成的位移）
@@ -1382,38 +1396,101 @@ function Install-LanguagePackV4 {
         $shellZh = [System.IO.File]::ReadAllBytes(($required | Where-Object Name -eq "desktop-shell").Path)
 
         # frame-shell（5.x 起的工件/代码预览面板）：存在翻译文件且 asar 中确有该面板时才处理
+        # 5.x：frame-shell.html 与其 i18n 在 app.asar（resources/frame/shell/i18n/frame-shell/）
+        # 18.x：迁移到 ion-dist.asar（i18n/frame-shell/），白名单 meta 标签随之移动
         $frameShellZh = $null
         $frameShellItem = $required | Where-Object Name -eq "frame-shell"
         if ($frameShellItem -and (Test-Path -LiteralPath $frameShellItem.Path -PathType Leaf)) {
-            $appHeaderJson = [ClaudeLangPack.AsarTool]::ReadHeader($appAsar).Json
-            if ($appHeaderJson.Contains('frame-shell.html')) {
-                $frameShellZh = [System.IO.File]::ReadAllBytes($frameShellItem.Path)
+            $frameShellZh = [System.IO.File]::ReadAllBytes($frameShellItem.Path)
+            $ionHeaderJson = [ClaudeLangPack.AsarTool]::ReadHeader($ionAsar).Json
+            if ($ionHeaderJson.Contains('"frame-shell":{"files":{')) {
+                $frameShellTarget = "ion-dist"
             }
             else {
-                Write-Host "  [提示] 当前版本无 frame-shell 面板，跳过其翻译" -ForegroundColor DarkGray
+                $appHeaderJson = [ClaudeLangPack.AsarTool]::ReadHeader($appAsar).Json
+                if ($appHeaderJson.Contains('frame-shell.html')) {
+                    $frameShellTarget = "app-asar"
+                } else {
+                    $frameShellTarget = $null
+                    Write-Host "  [提示] 当前版本无 frame-shell 面板，跳过其翻译" -ForegroundColor DarkGray
+                }
             }
         }
 
-        # ion-dist.asar：语言数组 + 对象映射补丁，注入 i18n/zh-CN.json 与 dynamic
-        Invoke-V4AsarSurgery -AsarPath $ionAsar -OutAsar "$ionAsar.new" `
-            -Patterns @{
-                '["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID"]' = '["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID","zh-CN"]';
-                ',"id-ID":"id"}' = ',"id-ID":"id","zh-CN":"zh"}'
-            } `
-            -Additions @{
-                "i18n/zh-CN.json" = $zhContent;
-                "i18n/dynamic/zh-CN.json" = $dynContent
+        # ion-dist.asar：语言数组 + 对象映射 + 显示名表补丁，注入 i18n/zh-CN.json 与 dynamic
+        # 说明：渲染包把「应用语言清单」复制进多个 chunk，Invoke-V4AsarSurgery
+        # 会对每个命中的条目分别打补丁（缺一个都会导致启动时回退 en-US）。
+        $ionPatterns = @{
+            '["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID"]' = '["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID","zh-CN"]';
+            ',"id-ID":"id"}' = ',"id-ID":"id","zh-CN":"zh"}';
+            # 语言显示名表（设置页语言选项文字）：用 \u 转义写入，避免脚本编码差异
+            '"id-ID":{name:"Indonesian (Indonesia)",localName:"Indonesia (Indonesia)"}};function t(' = '"id-ID":{name:"Indonesian (Indonesia)",localName:"Indonesia (Indonesia)"},"zh-CN":{name:"Chinese (Simplified)",localName:"中文（简体）"}};function t('
+        }
+        $ionAdditions = @{
+            "i18n/zh-CN.json" = $zhContent;
+            "i18n/dynamic/zh-CN.json" = $dynContent
+        }
+
+        if ($frameShellTarget -eq "ion-dist") {
+            # 18.x：frame-shell i18n 在 ion-dist.asar，白名单在 ion-dist 的 frame-shell.html meta 标签
+            # data-catalogs 的哈希为文件内容 SHA256 前 8 位，需动态计算
+            $ionHdr = [ClaudeLangPack.AsarTool]::ReadHeader($ionAsar)
+            $ionJson = $ionHdr.Json
+            $fsRange = [ClaudeLangPack.AsarTool]::FindEntryObject($ionJson, 'frame-shell.html')
+            if ($fsRange) {
+                $fsEntryJson = $ionJson.Substring($fsRange[0], $fsRange[1] - $fsRange[0])
+                if ($fsEntryJson -match '"size":(\d+),"offset":"(\d+)"') {
+                    $fsHtml = [System.Text.Encoding]::UTF8.GetString(
+                        [ClaudeLangPack.AsarTool]::ExtractEntry($ionAsar, $ionHdr.BaseOffset, [long]$Matches[2], [long]$Matches[1]))
+                    $shippedM = [regex]::Match($fsHtml, 'data-shipped="([^"]*)"')
+                    $catM = [regex]::Match($fsHtml, 'data-catalogs="([^"]*)"')
+                    if ($shippedM.Success -and $shippedM.Groups[1].Value -notlike '*zh-CN*') {
+                        $ionPatterns[$shippedM.Value] = 'data-shipped="' + $shippedM.Groups[1].Value + ',zh-CN"'
+                    }
+                    if ($catM.Success -and $catM.Groups[1].Value -notlike '*zh-CN*') {
+                        $sha = [System.Security.Cryptography.SHA256]::Create()
+                        $zhHash = ([System.BitConverter]::ToString($sha.ComputeHash($frameShellZh)).Replace('-','').ToLower().Substring(0,8))
+                        $sha.Dispose()
+                        $ionPatterns[$catM.Value] = 'data-catalogs="' + $catM.Groups[1].Value + ',zh-CN:' + $zhHash + '"'
+                    }
+                }
             }
+            $ionAdditions["i18n/frame-shell/zh-CN.json"] = $frameShellZh
+        }
+
+        Invoke-V4AsarSurgery -AsarPath $ionAsar -OutAsar "$ionAsar.new" `
+            -Patterns $ionPatterns `
+            -Additions $ionAdditions
         Move-Item -LiteralPath "$ionAsar.new" -Destination $ionAsar -Force
         Write-Host "  ion-dist.asar: OK"
 
         # app.asar：shell 语言白名单 fwt 补丁 + 注入 resources/i18n/zh-CN.json
         $appPatterns = @{ 'id:"id-ID"}' = 'id:"id-ID","zh":"zh-CN"}' }
         $appAdditions = @{ "resources/i18n/zh-CN.json" = $shellZh }
-        if ($frameShellZh) {
-            # frame-shell 的语言白名单在 frame-shell.html 的 meta 标签中（data-shipped / data-catalogs）
-            $appPatterns['data-shipped="en-US,de-DE,fr-FR,ko-KR,ja-JP,es-419,es-ES,it-IT,hi-IN,pt-BR,id-ID"'] = 'data-shipped="en-US,de-DE,fr-FR,ko-KR,ja-JP,es-419,es-ES,it-IT,hi-IN,pt-BR,id-ID,zh-CN"'
-            $appPatterns['id-ID:ebbc06132385" />'] = 'id-ID:ebbc06132385,zh-CN:0d3a9b7f2c51" />'
+        if ($frameShellTarget -eq "app-asar") {
+            # 5.x：frame-shell 的语言白名单在 app.asar 的 frame-shell.html meta 标签中
+            # data-catalogs 的 zh-CN 哈希动态计算（文件内容 SHA256 前 8 位）
+            $appHdr = [ClaudeLangPack.AsarTool]::ReadHeader($appAsar)
+            $appJson = $appHdr.Json
+            $fsRange2 = [ClaudeLangPack.AsarTool]::FindEntryObject($appJson, 'frame-shell.html')
+            if ($fsRange2) {
+                $fsEntryJson2 = $appJson.Substring($fsRange2[0], $fsRange2[1] - $fsRange2[0])
+                if ($fsEntryJson2 -match '"size":(\d+),"offset":"(\d+)"') {
+                    $fsHtml2 = [System.Text.Encoding]::UTF8.GetString(
+                        [ClaudeLangPack.AsarTool]::ExtractEntry($appAsar, $appHdr.BaseOffset, [long]$Matches[2], [long]$Matches[1]))
+                    $shippedM2 = [regex]::Match($fsHtml2, 'data-shipped="([^"]*)"')
+                    $catM2 = [regex]::Match($fsHtml2, 'data-catalogs="([^"]*)"')
+                    if ($shippedM2.Success -and $shippedM2.Groups[1].Value -notlike '*zh-CN*') {
+                        $appPatterns[$shippedM2.Value] = 'data-shipped="' + $shippedM2.Groups[1].Value + ',zh-CN"'
+                    }
+                    if ($catM2.Success -and $catM2.Groups[1].Value -notlike '*zh-CN*') {
+                        $sha2 = [System.Security.Cryptography.SHA256]::Create()
+                        $zhHash2 = ([System.BitConverter]::ToString($sha2.ComputeHash($frameShellZh)).Replace('-','').ToLower().Substring(0,8))
+                        $sha2.Dispose()
+                        $appPatterns[$catM2.Value] = 'data-catalogs="' + $catM2.Groups[1].Value + ',zh-CN:' + $zhHash2 + '"'
+                    }
+                }
+            }
             $appAdditions["resources/frame/shell/i18n/frame-shell/zh-CN.json"] = $frameShellZh
         }
         Invoke-V4AsarSurgery -AsarPath $appAsar -OutAsar "$appAsar.new" `
